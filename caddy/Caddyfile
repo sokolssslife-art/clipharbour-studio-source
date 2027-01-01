@@ -1,0 +1,165 @@
+# ClipHarbour — Caddy reverse proxy for self-hosted Postiz
+# Kit v3 (31.12.2026): MCP blocked by default, AGPL source link on login + app pages.
+# Automatic HTTPS (Let's Encrypt / ZeroSSL) for {$APP_DOMAIN}. DNS A record must point to the CX33 first.
+
+{
+	email {$ACME_EMAIL}
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+{$APP_DOMAIN:app.clipharbour.co.uk} {
+	# Short-form video uploads up to 512 MB
+	request_body {
+		max_size 512MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Cross-Origin-Opener-Policy "same-origin-allow-popups"
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+		-X-Powered-By
+	}
+
+	# SV-311: /auth/* is served uncompressed so the branding script tag can be injected (replace works on plain bodies only)
+	@compress {
+		not path /auth/*
+		not header Accept *text/html*
+	}
+	encode @compress zstd gzip
+
+	# Postiz /auth returns 500 when DISABLE_REGISTRATION=true
+	redir /auth /auth/login 302
+
+	# SV-311 26.12.2026 — ClipHarbour Studio branding on the sign-in screens only.
+	# Injects a small same-origin script tag before </body>; the script swaps visible "Postiz"
+	# branding for "ClipHarbour Studio" AFTER React hydration and hides the dead Sign Up link.
+	# SV-106 31.12.2026: also hides the Postiz testimonial/"20,000+ users" panel (not our claims) and fixes the server-side <title>.
+	# Postiz bundles are not modified. Rollback: restore Caddyfile.bak_sv311_20261226_1650.
+	@chbrand path /auth/*
+	handle @chbrand {
+		replace {
+			"<title>Postiz Login</title>" "<title>ClipHarbour Studio — Sign in</title>"
+			"</body>" `<style id="ch-auth-css">div[class*="pt-[88px]"][class*="lg:flex"]{display:none!important}</style><script src="/clipharbour-brand.js" defer></script><script src="/clipharbour-source.js" defer></script></body>`
+		}
+		reverse_proxy postiz:5000 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			# ask Postiz for an uncompressed body so the script tag can be injected
+			header_up -Accept-Encoding
+		}
+	}
+
+	# Branding script (served by Caddy, not Postiz)
+	handle /clipharbour-brand.js {
+		root * /srv/brand
+		header Content-Type "application/javascript; charset=utf-8"
+		header Cache-Control "no-cache"
+		file_server
+	}
+
+	# Kit v3.1 (31.12.2026): AGPL-3.0 corresponding source served by this server itself (no GitHub dependency).
+	# Files: ./site/source/clipharbour-studio-source.tar.gz (+ .sha256) -> container /srv/site/source/
+	handle /source/* {
+		root * /srv/site
+		header Content-Type "application/octet-stream"
+		header Content-Disposition "attachment"
+		header Cache-Control "no-cache"
+		file_server
+	}
+
+	# AGPL-3.0 source notice script (served by Caddy)
+	handle /clipharbour-source.js {
+		root * /srv/brand
+		header Content-Type "application/javascript; charset=utf-8"
+		header Cache-Control "no-cache"
+		file_server
+	}
+
+	# Kit v3: MCP endpoints blocked by default (403). Opt-in: CLIPHARBOUR_MCP=enabled in .env (see 00_START_HERE).
+	# An unknown value fails closed: Caddy refuses to start because the snippet file does not exist.
+	import /etc/caddy/mcp/{$CLIPHARBOUR_MCP:blocked}.caddy
+
+	# AGPL-3.0: add the "Source code (AGPL-3.0)" link to app pages (HTML documents only, not API/assets/RSC requests)
+	@chapp {
+		not path /api/* /_next/* /uploads/* /auth/* /mcp* /source/* /clipharbour-*.js /favicon* /icons/* /.well-known/*
+		header Accept *text/html*
+		not header RSC *
+	}
+	handle @chapp {
+		replace {
+			"</body>" `<script src="/clipharbour-source.js" defer></script></body>`
+		}
+		reverse_proxy postiz:5000 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			header_up -Accept-Encoding
+		}
+	}
+
+	# Web UI, API (/api/*), OAuth callbacks (/integrations/social/*)
+	handle {
+		reverse_proxy postiz:5000 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 10s
+				read_timeout 600s
+				write_timeout 600s
+			}
+		}
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
+
+# Apex / www -> app (optional; enable once clipharbour.co.uk is in Cloudflare and proxied or A-recorded)
+# clipharbour.co.uk, www.clipharbour.co.uk {
+# 	redir https://{$APP_DOMAIN:app.clipharbour.co.uk}{uri} permanent
+# }
+# --- Apex static site (added 24.12.2026, Stage 1): legal pages for Google / Meta / TikTok OAuth app review ---
+clipharbour.co.uk {
+	root * /srv/site
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+		-Server
+	}
+
+	encode zstd gzip
+
+	# Serve clean URLs (/privacy, /terms, /data-deletion) directly with 200, no trailing-slash redirect
+	@clean path /privacy /terms /data-deletion
+	rewrite @clean {path}/index.html
+
+	file_server
+
+	handle_errors {
+		root * /srv/site
+		rewrite * /index.html
+		file_server
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
+
+www.clipharbour.co.uk {
+	redir https://clipharbour.co.uk{uri} permanent
+}

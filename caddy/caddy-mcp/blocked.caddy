@@ -1,0 +1,17 @@
+# ClipHarbour Own-Server — MCP (AI-agent connector) endpoints: BLOCKED (default, kit v3).
+# Imported by Caddyfile / Caddyfile.ip-http when CLIPHARBOUR_MCP=blocked (or unset).
+# Real Postiz v1.47.0 backend routes (start.mcp.js): /mcp, /mcp/:id, /mcp-oauth, /mcp-oauth-chatgpt, /mcp-oauth-claude,
+# /mcp-oauth-dynamic, /sse/:id, /message/:id. The container nginx maps /api/* to the backend, so outside they are /api/<route>.
+# Not touched: the REST API (/api/*, incl. /api/public/v1/posts|upload|integrations) and OAuth callbacks (/integrations/social/*).
+@mcp_blocked {
+	path /mcp /mcp/* /mcp-oauth*
+	path /api/mcp /api/mcp/* /api/mcp-oauth*
+	path /api/sse/* /api/message/*
+	path /public/mcp /public/mcp/*
+	path /api/public/mcp /api/public/mcp/*
+	path /api/public/v1/mcp /api/public/v1/mcp/*
+}
+handle @mcp_blocked {
+	header Cache-Control "no-store"
+	respond "Forbidden" 403
+}

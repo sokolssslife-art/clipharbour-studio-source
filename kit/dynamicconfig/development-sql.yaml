@@ -1,0 +1,11 @@
+# /opt/postiz/dynamicconfig/development-sql.yaml
+# Страховочный конфиг динамических параметров Temporal (PostgreSQL backend).
+# Если вы клонировали официальный репозиторий gitroomhq/postiz-docker-compose, этот файл уже лежит на месте.
+# Используйте эту копию, если разворачиваете docker-compose.postiz.yaml вручную на чистой папке /opt/postiz.
+
+limit.maxIDLength:
+  - value: 255
+    constraints: {}
+system.forceSearchAttributesCacheRefreshOnRead:
+  - value: true
+    constraints: {}

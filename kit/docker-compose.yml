@@ -1,0 +1,211 @@
+# ClipHarbour — self-hosted Postiz stack for Hetzner CX23 (2 vCPU / 4 GB RAM / 40 GB NVMe + 4 GB swap); tuned down from CX33
+# Services: Caddy (HTTPS) -> Postiz -> PostgreSQL 16 + Redis 7 + Temporal (workflow engine Postiz needs for scheduling).
+# Temporal uses the SAME PostgreSQL 16 (separate DBs "temporal" / "temporal_visibility"), no Elasticsearch -> saves ~0.5-1 GB RAM.
+# All secrets come from .env (copy .env.example -> .env, chmod 600). Nothing secret is hardcoded here.
+#
+# Own-Server kit v2/v3 (31.12.2026): identical to prod /opt/clipharbour/docker-compose.yml except: images pinned by digest,
+# postiz built from Dockerfile.clipharbour, and PUBLIC_SCHEME (default https) so a trial by IP can use http://.
+# Kit v3 (31.12.2026): DISABLE_REGISTRATION defaults to true; HTTP_PUBLISH/HTTPS_PUBLISH let an IP trial bind 127.0.0.1 only;
+# Caddy imports caddy-mcp/<CLIPHARBOUR_MCP>.caddy (default blocked); NOT_SECURED only for the HTTP trial through an SSH tunnel.
+# Ports: ONLY Caddy publishes 80/443 (domain install) or 127.0.0.1:8080 (IP trial). Postiz, Postgres, Redis, Temporal are internal to clipharbour-net.
+
+name: clipharbour
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  caddy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0  # same base image as prod; the custom binary with the replace plugin is mounted from ./caddy-custom/caddy
+    container_name: clipharbour-caddy
+    restart: unless-stopped
+    ports:
+      # Domain install: 80/443 on all interfaces. IP trial (--ip-trial): HTTP_PUBLISH=127.0.0.1:8080, HTTPS_PUBLISH=127.0.0.1:8443
+      - "${HTTP_PUBLISH:-80}:80"
+      - "${HTTPS_PUBLISH:-443}:443"
+      - "${HTTPS_PUBLISH:-443}:443/udp"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-app.clipharbour.co.uk}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      CLIPHARBOUR_MCP: ${CLIPHARBOUR_MCP:-blocked}   # blocked (default) | enabled — see 00_START_HERE
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./site:/srv/site:ro
+      - ./brand:/srv/brand:ro
+      - ./caddy-mcp:/etc/caddy/mcp:ro
+      - ./caddy-custom/caddy:/usr/bin/caddy:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      postiz:
+        condition: service_started
+    mem_limit: 128m
+    cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks: [clipharbour-net]
+
+  postiz:
+    image: clipharbour-postiz:tiktok-compliant  # SV-273 pinned TikTok-compliant overlay (rollback: clipharbour-postiz:pre-sv273-20261227_0957)
+    build:
+      context: .
+      dockerfile: Dockerfile.clipharbour  # FROM ghcr.io/gitroomhq/postiz-app@sha256:60ea5047... (Postiz v1.47.0) + overrides/ TikTok overlay
+    container_name: postiz
+    restart: unless-stopped
+    # Exposed on loopback only (for local debugging / watchdog); public traffic goes through Caddy.
+    ports:
+      - "127.0.0.1:4007:5000"
+    environment:
+      MAIN_URL: "${PUBLIC_SCHEME:-https}://${APP_DOMAIN:-app.clipharbour.co.uk}"
+      FRONTEND_URL: "${PUBLIC_SCHEME:-https}://${APP_DOMAIN:-app.clipharbour.co.uk}"
+      NEXT_PUBLIC_BACKEND_URL: "${PUBLIC_SCHEME:-https}://${APP_DOMAIN:-app.clipharbour.co.uk}/api"
+      BACKEND_INTERNAL_URL: "http://localhost:5000"
+      IS_GENERAL: "true"
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET missing in .env}"
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-postiz}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing in .env}@postiz-postgres:5432/${POSTGRES_DB:-postiz}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD missing in .env}@postiz-redis:6379"
+      TEMPORAL_ADDRESS: "temporal:7233"
+      # Kit v3.1: true by default. Set RUN_CRON=false in .env on a test/drill copy of a live server so scheduled posts
+      # are not published twice and one-time refresh tokens (TikTok) are not rotated. --ip-trial sets it to false.
+      RUN_CRON: "${RUN_CRON:-true}"
+      # Closed by default. Fresh install only: set DISABLE_REGISTRATION=false in .env for the first start, create the admin
+      # through the SSH tunnel, then set it back to true and run docker compose up -d (see 00_START_HERE step 6).
+      DISABLE_REGISTRATION: "${DISABLE_REGISTRATION:-true}"
+      # Only for the HTTP trial through the SSH tunnel (cookies without the Secure flag). Empty for a domain install.
+      NOT_SECURED: "${NOT_SECURED:-}"
+      API_LIMIT: "${API_LIMIT:-300}"
+      NODE_OPTIONS: "--max-old-space-size=1536"
+      # Storage: "local" (default, inside /uploads volume) or "cloudflare" (R2 bucket clipharbour-media)
+      STORAGE_PROVIDER: "${STORAGE_PROVIDER:-local}"
+      UPLOAD_DIRECTORY: "/uploads"
+      NEXT_PUBLIC_UPLOAD_DIRECTORY: "/uploads"
+      CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:-}"
+      CLOUDFLARE_ACCESS_KEY: "${CLOUDFLARE_ACCESS_KEY:-}"
+      CLOUDFLARE_SECRET_ACCESS_KEY: "${CLOUDFLARE_SECRET_ACCESS_KEY:-}"
+      CLOUDFLARE_BUCKETNAME: "${CLOUDFLARE_BUCKETNAME:-clipharbour-media}"
+      CLOUDFLARE_BUCKET_URL: "${CLOUDFLARE_BUCKET_URL:-}"
+      CLOUDFLARE_REGION: "auto"
+      # OAuth apps (filled by Koda after the apps are approved; empty = provider hidden)
+      YOUTUBE_CLIENT_ID: "${YOUTUBE_CLIENT_ID:-}"
+      YOUTUBE_CLIENT_SECRET: "${YOUTUBE_CLIENT_SECRET:-}"
+      INSTAGRAM_APP_ID: "${INSTAGRAM_APP_ID:-}"
+      INSTAGRAM_APP_SECRET: "${INSTAGRAM_APP_SECRET:-}"
+      FACEBOOK_APP_ID: "${FACEBOOK_APP_ID:-}"
+      FACEBOOK_APP_SECRET: "${FACEBOOK_APP_SECRET:-}"
+      TIKTOK_CLIENT_ID: "${TIKTOK_CLIENT_ID:-}"
+      TIKTOK_CLIENT_SECRET: "${TIKTOK_CLIENT_SECRET:-}"
+      # NOTE: do NOT set STRIPE_* — without Stripe, self-hosted Postiz has no channel limits.
+    volumes:
+      - postiz-config:/config/
+      - postiz-uploads:/uploads/
+    depends_on:
+      postiz-postgres:
+        condition: service_healthy
+      postiz-redis:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "const r=require('http').get('http://localhost:5000/',res=>process.exit(res.statusCode<500?0:1));r.on('error',()=>process.exit(1));r.setTimeout(4000,()=>{r.destroy();process.exit(1)})"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+    mem_limit: 2g
+    cpus: 2.0
+    logging: *default-logging
+    networks: [clipharbour-net]
+
+  postiz-postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    container_name: postiz-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-postiz}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing in .env}"
+      POSTGRES_DB: "${POSTGRES_DB:-postiz}"
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "work_mem=8MB"
+      - "-c"
+      - "max_connections=100"
+    volumes:
+      - postgres16-data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    mem_limit: 768m
+    cpus: 1.0
+    logging: *default-logging
+    networks: [clipharbour-net]
+
+  postiz-redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    container_name: postiz-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD missing in .env}"
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\" --maxmemory 192mb --maxmemory-policy noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    mem_limit: 320m
+    cpus: 0.5
+    logging: *default-logging
+    networks: [clipharbour-net]
+
+  temporal:
+    image: ${TEMPORAL_IMAGE:-temporalio/auto-setup:1.25.2@sha256:b1edc1e20002d958c8182f2ae08dee877a125083683a627a44917683419ba6a8}
+    container_name: temporal
+    restart: unless-stopped
+    environment:
+      DB: "postgres12"
+      DB_PORT: "5432"
+      POSTGRES_USER: "${POSTGRES_USER:-postiz}"
+      POSTGRES_PWD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing in .env}"
+      POSTGRES_SEEDS: "postiz-postgres"
+      DYNAMIC_CONFIG_FILE_PATH: "config/dynamicconfig/development-sql.yaml"
+      # CX23 fix: auto-setup re-creates CustomTextField/CustomStringField on every start; with Postiz organizationId/postId (Text) that exceeds the 3-Text limit of SQL visibility and crash-loops Temporal
+      SKIP_ADD_CUSTOM_SEARCH_ATTRIBUTES: "true"
+    volumes:
+      - ./dynamicconfig:/etc/temporal/config/dynamicconfig:ro
+    depends_on:
+      postiz-postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health", "--address", "temporal:7233"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    mem_limit: 768m
+    cpus: 1.0
+    logging: *default-logging
+    networks: [clipharbour-net]
+
+volumes:
+  postgres16-data:
+  redis-data:
+  postiz-config:
+  postiz-uploads:
+  caddy-data:
+  caddy-config:
+
+networks:
+  clipharbour-net:
+    driver: bridge

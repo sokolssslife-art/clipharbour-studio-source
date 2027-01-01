@@ -1,0 +1,11 @@
+FROM ghcr.io/gitroomhq/postiz-app@sha256:60ea50479116d319b1feda4a74398492c251a5cae0cc1b9a1889ca64aa017397
+
+# ClipHarbour SV-273 - TikTok App Review compliance overlay (pinned base: Postiz v1.47.0, sha256:60ea5047...)
+COPY overrides/tiktok.provider.ts /app/libraries/nestjs-libraries/src/integrations/social/tiktok.provider.ts
+COPY overrides/tiktok.dto.ts /app/libraries/nestjs-libraries/src/dtos/posts/providers-settings/tiktok.dto.ts
+COPY overrides/tiktok.provider.tsx /app/apps/frontend/src/components/new-launch/providers/tiktok/tiktok.provider.tsx
+
+ENV NODE_OPTIONS=--max-old-space-size=4608
+RUN pnpm --filter ./apps/backend run build && \
+    pnpm --filter ./apps/orchestrator run build && \
+    pnpm --filter ./apps/frontend run build

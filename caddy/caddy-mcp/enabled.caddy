@@ -1,0 +1,9 @@
+# ClipHarbour Own-Server — MCP endpoints ENABLED (opt-in: CLIPHARBOUR_MCP=enabled in .env, then docker compose up -d caddy).
+# Only for an owner who connects an AI agent with a Postiz API key. Postiz still requires the key (401 without it).
+# Streaming (SSE / Streamable HTTP), so no response buffering.
+@mcp path /api/mcp* /mcp* /api/sse/* /api/message/*
+handle @mcp {
+	reverse_proxy postiz:5000 {
+		flush_interval -1
+	}
+}
